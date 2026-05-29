@@ -2163,10 +2163,10 @@ function extrairItemCardapioComObs(texto = '', cardapio = []) {
 }
 
 function extrairItemCardapioSimples(texto = '', cardapio = []) {
-  const itemReal = encontrarItemCardapioPorIntencao(texto, cardapio);
-  if (!itemReal) return null;
+  // Nunca extrai item se o cliente está pedindo o cardápio
+  if (clientePediuCardapio(texto)) return null;
 
-  const nome = itemReal.nome || itemReal.name || '';
+  const itemReal = encontrarItemCardapioPorIntencao(texto, cardapio);
   const preco = parseValorMonetario(itemReal.preco ?? itemReal.price);
   if (!nome || preco <= 0) return null;
   const sabor = /\bsuco\b/i.test(nome) ? extrairSaborBebida(texto) : '';
@@ -2180,6 +2180,9 @@ function extrairItemCardapioSimples(texto = '', cardapio = []) {
 }
 
 function extrairItensCardapioMultiplos(texto = '', cardapio = []) {
+  // Nunca extrai itens se o cliente está pedindo o cardápio
+  if (clientePediuCardapio(texto)) return [];
+
   const textoCompacto = normalizarBuscaCompacta(texto);
   if (!textoCompacto || !Array.isArray(cardapio) || cardapio.length === 0) return [];
 
@@ -2553,6 +2556,15 @@ function clienteNaoQuerMaisItens(texto = '') {
 function extrairEnderecoEntregaDireto(texto = '') {
   const raw = String(texto || '').trim();
   if (!raw || raw.length < 6) return null;
+
+  // PROTEÇÃO: rejeita se parece código-fonte ou conteúdo técnico
+  if (/\/\/|const\s|function\s|=>\s*\{|LineNumber|\bLine\b.*\d{2,}|\bconst\b|\blet\b|\bvar\b|bufferMensagens|sessionId|\.filter\(|\.map\(/.test(raw)) {
+    return null;
+  }
+
+  // Rejeita textos muito longos para endereço (endereço real tem < 200 chars)
+  if (raw.length > 200) return null;
+
   if (!/\b(rua|r\.|avenida|av\.|travessa|alameda|bairro|setor|quadra|qd\.|casa|apto|apartamento|n[uú]mero|numero|n[ºo°]|\d{1,5})\b/i.test(raw)) {
     return null;
   }
@@ -2571,9 +2583,14 @@ function extrairNomeClientePedido(texto = '') {
   const raw = String(texto || '').trim();
   if (!raw || raw.length < 2 || raw.length > 80) return null;
   if (/[0-9@:/\\]|https?:|google\.com|maps/i.test(raw)) return null;
-  if (/\b(card[aá]pio|menu|pedido|pix|cart[aã]o|dinheiro|delivery|entrega|retirada|consumo|rua|avenida|bairro|setor|pastel|x[-\s]?salada|hamb[uú]rguer|batata|sim|ok|certo|confirmar|não|nao|somente|isso)\b/i.test(raw)) {
-    return null;
-  }
+  if (/\b(card[aá]pio|menu|pedido|pix|cart[aã]o|dinheiro|delivery|entrega|retirada|consumo|rua|avenida|bairro|setor|pastel|x[-\s]?salada|hamb[uú]rguer|batata|sim|ok|certo|confirmar|não|nao|somente|isso|coca|suco|água|agua|refri|refrigerante|tamb[eé]m|tambem|quero|queria|mais|outro|outra)\b/i.test(raw)) {
+  return null;
+}
+
+// Bloco extra: se a frase tem mais de 3 palavras e contém conjunção/item, não é nome
+if (raw.split(/\s+/).length > 3 && /\b(e|mais|com|tamb[eé]m|tambem)\b/i.test(raw)) {
+  return null;
+}
 
   const match = raw.match(/\b(?:meu nome(?: completo)?\s+[ée]|sou|eu sou|aqui é|aqui e|nome é|nome e)\s+([A-Za-zÀ-ÿ]+(?:\s+[A-Za-zÀ-ÿ]+){0,5})\b/i);
   const nome = (match?.[1] || raw)
@@ -5514,6 +5531,70 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         return;
       }
 
+      const ctxPedidoAtual = await carregarContextoPedido(sessionId, stateScope);
+      if (clienteConfirmouPedido(textoCompleto) && pedidoRestauranteCompleto(ctxPedidoAtual)) {
+        const respostaConfirmacao = await registrarPedidoRestaurante({
+          config,
+          clienteId,
+          telefoneLimpo: telefoneValido,
+          nomeContato,
+          ctxPedido: ctxPedidoAtual
+        });
+
+        await salvarMemoria(sessionId, 'assistant', respostaConfirmacao, config.workspace_id);
+
+        const partes = respostaConfirmacao.split(/\n\n+/).filter(t => t.trim().length > 0);
+        for (const parte of partes) {
+          perfEtapa = Date.now();
+          await sendHumanMessage(sock, remetente, parte.trim());
+          perfWhatsApp += Date.now() - perfEtapa;
+          if (partes.length > 1) await delay(500);
+        }
+
+        if (respostaConfirmacao.includes('Em breve começa o preparo')) {
+          limparContextoPedido(sessionId, stateScope);
+          console.log(`🧹 [${clienteId}] Contexto pedido limpo após confirmação direta`);
+        }
+
+        console.log(`⏱️ [${clienteId}] Pedido confirmado sem IA (${Date.now() - perfInicio}ms)`);
+        return;
+      }
+
+      if (clientePediuCardapio(textoCompleto)) {
+        if (contextoPedidoAtual?.itens?.length) {
+          await arquivarContextoPedidoComoReferencia(sessionId, contextoPedidoAtual, stateScope, 'cardapio_solicitado');
+          limparContextoPedido(sessionId, stateScope);
+          contextoPedidoAtual = null;
+          if (entregaUnica) {
+            await salvarContextoPedido(sessionId, { tipo_entrega: entregaUnica }, stateScope);
+            contextoPedidoAtual = { tipo_entrega: entregaUnica };
+          }
+          console.log(`🧹 [${clienteId}] Pedido anterior isolado porque cliente pediu cardápio`);
+        }
+
+        // Salva a mensagem do usuário NA MEMÓRIA antes de enviar o cardápio
+        // Isso garante que o Gemini saiba que o cardápio já foi enviado
+        if (!memoriaUsuarioSalva) {
+          await salvarMemoria(sessionId, 'user', textoCompleto, config.workspace_id);
+          memoriaUsuarioSalva = true;
+        }
+
+        const enviouCardapio = await enviarCardapioRestaurante({
+          config,
+          sock,
+          remetente,
+          sessionId,
+          clienteId,
+          telefoneValido,
+          nomeContato
+        });
+
+        if (enviouCardapio) {
+          console.log(`🍽️ [${clienteId}] Cardápio enviado por pedido direto do cliente — sem chamar IA`);
+          return;
+        }
+      }
+
       if (clienteNaoQuerMaisItens(textoCompleto) && contextoPedidoAtual?.itens?.length) {
         const ctxAtualizado = {
           ...contextoPedidoAtual,
@@ -5869,70 +5950,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         });
 
         console.log(`📋 [${clienteId}] Item não localizado; cardápio enviado para resolver escolha`);
-        return;
-      }
-
-      if (clientePediuCardapio(textoCompleto)) {
-        if (contextoPedidoAtual?.itens?.length) {
-          await arquivarContextoPedidoComoReferencia(sessionId, contextoPedidoAtual, stateScope, 'cardapio_solicitado');
-          limparContextoPedido(sessionId, stateScope);
-          contextoPedidoAtual = null;
-          if (entregaUnica) {
-            await salvarContextoPedido(sessionId, { tipo_entrega: entregaUnica }, stateScope);
-            contextoPedidoAtual = { tipo_entrega: entregaUnica };
-          }
-          console.log(`🧹 [${clienteId}] Pedido anterior isolado porque cliente pediu cardápio`);
-        }
-
-        // Salva a mensagem do usuário NA MEMÓRIA antes de enviar o cardápio
-        // Isso garante que o Gemini saiba que o cardápio já foi enviado
-        if (!memoriaUsuarioSalva) {
-          await salvarMemoria(sessionId, 'user', textoCompleto, config.workspace_id);
-          memoriaUsuarioSalva = true;
-        }
-
-        const enviouCardapio = await enviarCardapioRestaurante({
-          config,
-          sock,
-          remetente,
-          sessionId,
-          clienteId,
-          telefoneValido,
-          nomeContato
-        });
-
-        if (enviouCardapio) {
-          console.log(`🍽️ [${clienteId}] Cardápio enviado por pedido direto do cliente — sem chamar IA`);
-          return;
-        }
-      }
-
-      const ctxPedidoAtual = await carregarContextoPedido(sessionId, stateScope);
-      if (clienteConfirmouPedido(textoCompleto) && pedidoRestauranteCompleto(ctxPedidoAtual)) {
-        const respostaConfirmacao = await registrarPedidoRestaurante({
-          config,
-          clienteId,
-          telefoneLimpo: telefoneValido,
-          nomeContato,
-          ctxPedido: ctxPedidoAtual
-        });
-
-        await salvarMemoria(sessionId, 'assistant', respostaConfirmacao, config.workspace_id);
-
-        const partes = respostaConfirmacao.split(/\n\n+/).filter(t => t.trim().length > 0);
-        for (const parte of partes) {
-          perfEtapa = Date.now();
-          await sendHumanMessage(sock, remetente, parte.trim());
-          perfWhatsApp += Date.now() - perfEtapa;
-          if (partes.length > 1) await delay(500);
-        }
-
-        if (respostaConfirmacao.includes('Em breve começa o preparo')) {
-          limparContextoPedido(sessionId, stateScope);
-          console.log(`🧹 [${clienteId}] Contexto pedido limpo após confirmação direta`);
-        }
-
-        console.log(`⏱️ [${clienteId}] Pedido confirmado sem IA (${Date.now() - perfInicio}ms)`);
         return;
       }
 

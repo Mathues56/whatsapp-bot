@@ -1,0 +1,174 @@
+import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion, useMultiFileAuthState, downloadMediaMessage } from '@whiskeysockets/baileys';
+import pino from 'pino';
+import { createClient } from '@supabase/supabase-js';
+import QRCode from 'qrcode';
+import express from 'express';
+import cors from 'cors';
+import axios from 'axios';
+import fs from 'fs';
+import FormData from 'form-data';
+
+// ==========================================
+// CONFIGURAÇÕES
+// ==========================================
+const supabaseUrl = 'https://mpdakwnvculymioxjmdm.supabase.co';
+const supabaseKey = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1wZGFrd252Y3VseW1pb3hqbWRtIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NDUzNTUyMTIsImV4cCI6MjA2MDkzMTIxMn0.lZQC5Oki3UWSdKiuRy1oyGJYy2Jffqd2hLzaIENC19g';
+const supabase = createClient(supabaseUrl, supabaseKey);
+
+const WEBHOOK_N8N_URL = 'https://matheus569.app.n8n.cloud/webhook-test/whatsapp-webhook';
+const CLIENTE_ID = 'cliente_108';
+const WORKSPACE_ID = 'workspace_102';
+const CANAL_ID = 'canal_whatsapp_01';
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+let socketGlobal = null;
+
+async function salvarMensagem({ telefone, role, content, tipo = 'chat' }) {
+  const { error } = await supabase.from('messages').insert([{
+    workspace_id: WORKSPACE_ID,
+    canal_id: CANAL_ID,
+    cliente_id: CLIENTE_ID,
+    telefone,
+    role,
+    tipo,
+    content,
+    created_at: new Date()
+  }]);
+  if (error) console.error('❌ Erro Supabase:', error.message);
+}
+
+// ==========================================
+// BOT WHATSAPP
+// ==========================================
+async function iniciarBot() {
+  console.log('⏳ Iniciando Pulse Desk...');
+
+  const { state, saveCreds } = await useMultiFileAuthState(`./sessao_${CLIENTE_ID}`);
+  const { version } = await fetchLatestBaileysVersion();
+
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: 'silent' }),
+    printQRInTerminal: false,
+    browser: ['Ubuntu', 'Chrome', '120.0.0.0'],
+    syncFullHistory: false,
+    markOnlineOnConnect: true,
+    connectTimeoutMs: 60000,
+    defaultQueryTimeoutMs: 0
+  });
+
+  socketGlobal = sock;
+
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    if (qr) {
+      console.log('\n📌 Escaneie o QR:');
+      QRCode.toString(qr, { type: 'terminal', small: true }, (err, str) => console.log(str));
+    }
+    if (connection === 'open') console.log('\n✅ BOT 100% ONLINE E LOGADO!');
+    if (connection === 'close') {
+      const erro = lastDisconnect?.error?.output?.statusCode;
+      if (erro !== DisconnectReason.loggedOut) {
+        console.log('🔄 Reconectando...');
+        setTimeout(iniciarBot, 5000);
+      }
+    }
+  });
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('messages.upsert', async ({ messages }) => {
+    const msg = messages[0];
+    if (!msg.message || msg.key.fromMe) return;
+
+    const remetente = msg.key.remoteJid;
+    const tipoMsg = Object.keys(msg.message)[0];
+
+    // ── TEXTO ──────────────────────────────
+    if (tipoMsg === 'conversation' || tipoMsg === 'extendedTextMessage') {
+      const texto = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
+      if (!texto) return;
+
+      console.log(`\n👤 Texto de ${remetente}: ${texto}`);
+      await salvarMensagem({ telefone: remetente, role: 'user', content: texto, tipo: 'chat' });
+
+      try {
+        await axios.post(WEBHOOK_N8N_URL, {
+          cliente_id: CLIENTE_ID,
+          telefone: remetente,
+          mensagem: texto,
+          tipo: 'texto'
+        });
+      } catch (err) {
+        console.error('❌ Erro ao chamar n8n (texto):', err.message);
+      }
+    }
+
+    // ── ÁUDIO ──────────────────────────────
+    else if (tipoMsg === 'audioMessage') {
+      console.log(`\n🎤 Áudio recebido de ${remetente} — baixando...`);
+
+      try {
+        // Baixa o áudio como buffer
+        const buffer = await downloadMediaMessage(msg, 'buffer', {});
+
+        // Salva temporariamente em disco
+        const caminhoAudio = `./audio_temp_${Date.now()}.ogg`;
+        fs.writeFileSync(caminhoAudio, buffer);
+        console.log('💾 Áudio salvo temporariamente:', caminhoAudio);
+
+        // Envia pro n8n com o áudio em base64
+        const audioBase64 = buffer.toString('base64');
+
+        await axios.post(WEBHOOK_N8N_URL, {
+          cliente_id: CLIENTE_ID,
+          telefone: remetente,
+          mensagem: '',
+          tipo: 'audio',
+          audio_base64: audioBase64,
+          audio_mimetype: 'audio/ogg; codecs=opus'
+        });
+
+        console.log('📤 Áudio enviado pro n8n para transcrição');
+
+        // Remove arquivo temporário
+        fs.unlinkSync(caminhoAudio);
+
+      } catch (err) {
+        console.error('❌ Erro ao processar áudio:', err.message);
+      }
+    }
+
+    // ── OUTROS TIPOS (imagem, documento, etc) ──
+    else {
+      console.log(`ℹ️ Tipo de mensagem não suportado ainda: ${tipoMsg}`);
+    }
+  });
+}
+
+// ==========================================
+// API REST
+// ==========================================
+app.post('/api/enviar-mensagem', async (req, res) => {
+  const { telefone, mensagem } = req.body;
+  if (!socketGlobal) return res.status(500).send('Bot offline');
+  try {
+    await socketGlobal.sendMessage(telefone, { text: mensagem });
+    await salvarMensagem({ telefone, role: 'assistant', content: mensagem });
+    res.status(200).json({ sucesso: true });
+  } catch (error) {
+    res.status(500).json({ erro: error.message });
+  }
+});
+
+app.get('/api/status', (req, res) => {
+  res.json({ online: !!socketGlobal, cliente_id: CLIENTE_ID });
+});
+
+app.listen(3000, () => {
+  console.log('🌐 API Pulse Desk na porta 3000');
+  iniciarBot();
+});

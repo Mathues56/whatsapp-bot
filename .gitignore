@@ -1,0 +1,7 @@
+node_modules/
+.env
+.env.local
+auth_info/
+sessao_cliente_*/
+qr.png
+audio_temp_*.ogg

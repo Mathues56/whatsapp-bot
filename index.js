@@ -1901,9 +1901,7 @@ function parecePedidoGenericoDeLanche(texto = '') {
 }
 
 function respostaItemNaoLocalizadoComCardapio(texto = '') {
-  return parecePedidoGenericoDeLanche(texto)
-    ? 'Vou te mandar o cardápio de hoje pra você dar uma olhada nas opções.\n\nMe fala o nome do lanche que você escolher.'
-    : 'Vou te mandar o cardápio de hoje pra você conferir as opções.\n\nMe fala o nome do item que você escolher.';
+  return 'Hmm, não tenho certeza qual item você quis dizer 😅\n\nQuer que eu te mande o cardápio de hoje pra você escolher?';
 }
 
 async function reiniciarEscolhaPedidoPreservandoEntrega(sessionId, scope = {}) {
@@ -2602,15 +2600,14 @@ function encontrarItemNoPedidoPorTexto(texto = '', ctxPedido = {}) {
     .map(item => {
       const nome = normalizarTextoBusca(item.nome);
       const compacto = normalizarBuscaCompacta(item.nome);
+      // CORREÇÃO: removidos scores hardcodados que inventavam itens.
+      // Só faz match se o nome do item está explicitamente no texto do cliente.
       const score =
         (nome && t.includes(nome) ? 10 : 0) +
-        (compacto && normalizarBuscaCompacta(t).includes(compacto) ? 8 : 0) +
-        (nome.includes('batata') && /\bbatata\b/.test(t) ? 6 : 0) +
-        (nome.includes('coca') && /\bcoca\b/.test(t) ? 6 : 0) +
-        (nome.includes('brownie') && /\bbrownie\b/.test(t) ? 6 : 0);
+        (compacto && normalizarBuscaCompacta(t).includes(compacto) ? 8 : 0);
       return { item, score };
     })
-    .filter(c => c.score > 0)
+    .filter(c => c.score >= 8)
     .sort((a, b) => b.score - a.score);
 
   return candidatos[0]?.item || null;
@@ -5004,13 +5001,6 @@ async function enviarCardapioRestaurante({
     if (enviou) {
       const msgMemoria = '[Cardápio enviado como imagem]';
       await salvarMemoria(sessionId, 'assistant', msgMemoria, config.workspace_id);
-      await salvarMensagem({
-        clienteId,
-        telefone: telefoneValido,
-        role: 'assistant',
-        content: msgMemoria,
-        nomeContato
-      });
       return true;
     }
   }
@@ -5019,13 +5009,6 @@ async function enviarCardapioRestaurante({
   const textoCardapio = `${aberturaCardapioRestaurante(config)}${config.cardapio_formatado}`;
 
   await salvarMemoria(sessionId, 'assistant', textoCardapio, config.workspace_id);
-  await salvarMensagem({
-    clienteId,
-    telefone: telefoneValido,
-    role: 'assistant',
-    content: textoCardapio,
-    nomeContato
-  });
   await sendHumanMessage(sock, remetente, textoCardapio);
   return true;
 }
@@ -5266,13 +5249,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
           if (!validos.length) {
             const respostaDiretaPedido = 'Não consegui confirmar os itens do último pedido no cardápio cadastrado de hoje.\n\nMe manda o nome da opção que você quer pedir?';
             await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-            await salvarMensagem({
-              clienteId,
-              telefone: telefoneValido,
-              role: 'assistant',
-              content: respostaDiretaPedido,
-              nomeContato
-            });
             await sendHumanMessage(sock, remetente, respostaDiretaPedido);
             console.log(`⚠️ [${clienteId}] Último pedido não reaproveitado: item fora do cardápio atual`);
             return;
@@ -5309,13 +5285,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
           });
 
           await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-          await salvarMensagem({
-            clienteId,
-            telefone: telefoneValido,
-            role: 'assistant',
-            content: respostaDiretaPedido,
-            nomeContato
-          });
 
           const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
           for (const parte of partes) {
@@ -5350,13 +5319,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
 
         const respostaDiretaPedido = respostaInicioPedidoRestaurante(config);
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5394,13 +5356,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         });
 
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5418,13 +5373,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         const formas = formasPagamentoAtivas(config).join(', ');
         const respostaDiretaPedido = `No momento está ativo: ${formas}.\n\nComo vai ser o pagamento?`;
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5442,13 +5390,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         const tipos = tiposEntregaAtivos(config).join(', ');
         const respostaDiretaPedido = `No momento trabalhamos com ${tipos}.\n\nMe manda sua localização ou o endereço de entrega.`;
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5474,13 +5415,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
           mensagemUsuario: textoCompleto
         });
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5512,13 +5446,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
           mensagemUsuario: textoCompleto
         });
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5540,13 +5467,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
           mensagemUsuario: textoCompleto
         });
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5581,13 +5501,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
           mensagemUsuario: textoCompleto
         });
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5615,13 +5528,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
           mensagemUsuario: textoCompleto
         });
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5649,13 +5555,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
           ? respostaProximaEtapaPedido(ctxAtualizado, config)
           : 'Pronto, retirei esse item do pedido.\n\nO que você vai querer pedir?';
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5693,13 +5592,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
           mensagemUsuario: textoCompleto
         });
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5749,13 +5641,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         });
 
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5790,13 +5675,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         const respostaDiretaPedido = `${respostaProximaEtapaPedido(ctxAtualizado, config).split('\n\n')[0]}\n\nQual tamanho da batata: ${tamanhos.join(', ') || 'P, M ou G'}?`;
 
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5819,13 +5697,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         const respostaDiretaPedido = `Qual tamanho da batata: ${tamanhos.join(', ') || 'P, M ou G'}?`;
 
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         await sendHumanMessage(sock, remetente, respostaDiretaPedido);
         console.log(`🍟 [${clienteId}] Tamanho da batata solicitado antes de salvar item`);
@@ -5854,13 +5725,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         });
 
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5897,13 +5761,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         });
 
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -5948,13 +5805,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
           });
 
           await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-          await salvarMensagem({
-            clienteId,
-            telefone: telefoneValido,
-            role: 'assistant',
-            content: respostaDiretaPedido,
-            nomeContato
-          });
 
           const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
           for (const parte of partes) {
@@ -5983,13 +5833,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
           ultimo_item_pendente: textoCompleto
         }, stateScope);
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -6006,13 +5849,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
       if (contextoPedidoAtual?.itens?.length && pareceComplementoDePedido(textoCompleto)) {
         const respostaDiretaPedido = respostaItemNaoLocalizadoComCardapio(textoCompleto);
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -6082,13 +5918,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         });
 
         await salvarMemoria(sessionId, 'assistant', respostaConfirmacao, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaConfirmacao,
-          nomeContato
-        });
 
         const partes = respostaConfirmacao.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -6115,13 +5944,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
           mensagemUsuario: textoCompleto
         });
         await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaDiretaPedido,
-          nomeContato
-        });
 
         const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -6150,13 +5972,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         limparContextoAgendamento(sessionId, stateScope);
         const respostaIndisponivel = respostaServicoClinicaIndisponivel(catalogoServicosClinica);
         await salvarMemoria(sessionId, 'assistant', respostaIndisponivel, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaIndisponivel,
-          nomeContato
-        });
 
         const partes = respostaIndisponivel.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -6258,13 +6073,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         limparContextoAgendamento(sessionId, stateScope);
         const respostaIndisponivel = respostaServicoClinicaIndisponivel(catalogoServicosClinica);
         await salvarMemoria(sessionId, 'assistant', respostaIndisponivel, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaIndisponivel,
-          nomeContato
-        });
 
         const partes = respostaIndisponivel.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -6437,13 +6245,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
           : 'Entendi.\n\nNão encontrei horários livres próximos nessa agenda. Quer que eu acione a equipe para verificar um encaixe?';
 
         await salvarMemoria(sessionId, 'assistant', respostaSlots, config.workspace_id);
-        await salvarMensagem({
-          clienteId,
-          telefone: telefoneValido,
-          role: 'assistant',
-          content: respostaSlots,
-          nomeContato
-        });
 
         const partes = respostaSlots.split(/\n\n+/).filter(t => t.trim().length > 0);
         for (const parte of partes) {
@@ -6466,13 +6267,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
 
         if (respostaDiretaClinica) {
           await salvarMemoria(sessionId, 'assistant', respostaDiretaClinica, config.workspace_id);
-          await salvarMensagem({
-            clienteId,
-            telefone: telefoneValido,
-            role: 'assistant',
-            content: respostaDiretaClinica,
-            nomeContato
-          });
 
           const partes = respostaDiretaClinica.split(/\n\n+/).filter(t => t.trim().length > 0);
           for (const parte of partes) {
@@ -6501,13 +6295,6 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
 
           if (resultadoDireto?.resposta) {
             await salvarMemoria(sessionId, 'assistant', resultadoDireto.resposta, config.workspace_id);
-            await salvarMensagem({
-              clienteId,
-              telefone: telefoneValido,
-              role: 'assistant',
-              content: resultadoDireto.resposta,
-              nomeContato
-            });
 
             const partes = resultadoDireto.resposta.split(/\n\n+/).filter(t => t.trim().length > 0);
             for (const parte of partes) {
@@ -6771,10 +6558,9 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
       return;
     }
 
-    // Salva resposta da IA na memória e no inbox
+    // Salva resposta da IA somente na memória do agente.
     const respostaLimpaFinal = removerTagsInternas(resposta);
     await salvarMemoria(sessionId, 'assistant', respostaLimpaFinal, config.workspace_id);
-    await salvarMensagem({ clienteId, telefone: telefoneValido, role: 'assistant', content: respostaLimpaFinal, nomeContato });
 
     gravarLogInteracao({
       workspaceId: config.workspace_id,
@@ -6914,12 +6700,17 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
     console.error('❌ Erro no processamento acumulado:', err.message);
   } finally {
     instancias[clienteId]?._processandoSessoes?.delete(sessionId);
-    if (bufferMensagens[sessionId]?.some(texto => String(texto || '').trim())) {
+    // CORREÇÃO LOOP: só reagenda se a mensagem veio de fora (do cliente),
+    // nunca reagenda por causa de eco do próprio bot.
+    const bufferPendente = (bufferMensagens[sessionId] || []).filter(texto => String(texto || '').trim());
+    if (bufferPendente.length > 0) {
+      delete bufferMensagens[sessionId];
       if (timersProcessamento[sessionId]) clearTimeout(timersProcessamento[sessionId]);
+      bufferMensagens[sessionId] = bufferPendente;
       timersProcessamento[sessionId] = setTimeout(() => {
         processarMensagemAcumulada(clienteId, instance, sock, remetente, nomeContato, telefoneBanco);
-      }, 500);
-      console.log(`🔁 [${clienteId}] Mensagem recebida durante processamento — reagendada`);
+      }, 1500);
+      console.log(`🔁 [${clienteId}] Mensagem real pendente — reagendada (${bufferPendente.length} msg)`);
     }
     const total = Date.now() - perfInicio;
     console.log(`[PERF] Supabase: ${perfSupabase}ms`);
@@ -7230,7 +7021,16 @@ async function iniciarBot(clienteId, instance = clienteId, opcoes = {}) {
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
     const msg = messages[0];
-    if (!msg.message || msg.key.fromMe) return;
+    if (!msg.message || msg.key.fromMe) return; // já ignora eco do próprio bot
+
+    // CORREÇÃO EXTRA: ignora se o remetente for o número do próprio bot
+    const numeroBot = instancias[clienteId]?.sock?.user?.id?.split(':')[0] || '';
+    const remetenteMsg = (msg.key.remoteJid || '').replace('@s.whatsapp.net', '').replace('@c.us', '');
+    if (numeroBot && remetenteMsg === numeroBot) {
+      console.log(`🔕 [${clienteId}] Eco do próprio bot ignorado: ${remetenteMsg}`);
+      return;
+    }
+
     const msgId = msg.key.id || `${msg.key.remoteJid}_${Date.now()}`;
     const mensagemKey = `${clienteId}_${msg.key.remoteJid || ''}_${msgId}`;
     if (msg.key.id && jaProcessouMensagemRecebida(mensagemKey)) {
@@ -7425,7 +7225,6 @@ async function iniciarBot(clienteId, instance = clienteId, opcoes = {}) {
 
         await salvarMemoria(sessionId2, 'user', `[Imagem enviada]${caption ? ': ' + caption : ''}`, config.workspace_id);
         await salvarMemoria(sessionId2, 'assistant', resposta, config.workspace_id);
-        await salvarMensagem({ clienteId, telefone: telReal, role: 'assistant', content: resposta, nomeContato, fotoUrl });
 
         const partes = resposta.split(/\n\n+/).filter(t => t.trim());
         for (const parte of partes) {

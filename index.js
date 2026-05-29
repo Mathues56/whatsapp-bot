@@ -2163,10 +2163,11 @@ function extrairItemCardapioComObs(texto = '', cardapio = []) {
 }
 
 function extrairItemCardapioSimples(texto = '', cardapio = []) {
-  // Nunca extrai item se o cliente está pedindo o cardápio
   if (clientePediuCardapio(texto)) return null;
 
   const itemReal = encontrarItemCardapioPorIntencao(texto, cardapio);
+  if (!itemReal) return null;
+  const nome = itemReal.nome || itemReal.name || '';
   const preco = parseValorMonetario(itemReal.preco ?? itemReal.price);
   if (!nome || preco <= 0) return null;
   const sabor = /\bsuco\b/i.test(nome) ? extrairSaborBebida(texto) : '';

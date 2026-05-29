@@ -3658,7 +3658,18 @@ async function chamarGemini(config, knowledge, produtos, historico, mensagemUsua
     // ================================================================
     // BLOCO 3 — ENGENHARIA DE COMPORTAMENTO E MODO RESTAURANTE
     // ================================================================
-    const interpretacao = await interpretarMensagem(mensagemUsuario, historico, nomeContato);
+    const interpretacao = await Promise.race([
+      interpretarMensagem(mensagemUsuario, historico, nomeContato),
+      new Promise(resolve => setTimeout(() => resolve({
+        intencao: 'outro',
+        estagio: 'frio',
+        tom_usuario: 'neutro',
+        palavras_chave: [],
+        dor_identificada: null,
+        urgencia: 'baixa',
+        requer_humano: false
+      }), 3000))
+    ]);
     console.log(`🧠 [${clienteId}] Interpretação:`, JSON.stringify(interpretacao));
     // Se Gemini não retornou nada na interpretação, loga mas continua
     if (!interpretacao || interpretacao.intencao === 'outro') {
@@ -4383,6 +4394,7 @@ AGENDAMENTO E TRANSFERÊNCIA:
         model: GEMINI_MODEL,
         messages: [
           { role: 'system', content: systemPrompt },
+          ...historicoCom.filter(m => m.role !== 'system'),
           { role: 'user', content: mensagemUsuario }
         ],
         max_tokens: 350,

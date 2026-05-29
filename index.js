@@ -8004,7 +8004,7 @@ app.get('/api/codigo-pareamento', requireInternalApiKey, async (req, res) => {
 // START
 // ==========================================
 app.listen(PORT, () => {
-  console.log(`🌐 API Lomera pro 1 na porta ${PORT}`);
+  console.log(`🌐 API Lomera po 1 na porta ${PORT}`);
   console.log('🤖 Integrado com GOOGLE GEMINI via compatibilidade OpenAI!');
   console.log('💎 MODO PREMIUM DE COPYWRITING ATIVADO!');
   console.log('🧩 Multi-cliente ativo: sessões iniciam sob demanda pelo clienteId.');

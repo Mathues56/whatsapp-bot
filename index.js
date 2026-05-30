@@ -76,22 +76,26 @@ const SUPABASE_KEY = firstEnv([
   'SUPABASE_SERVICE_KEY'
 ]);
 
-// ── API PRINCIPAL: GOOGLE GEMINI ──────────────────────────────────────────
-const GEMINI_API_KEY      = process.env.GEMINI_API_KEY;
-const GEMINI_BASE_URL     = 'https://generativelanguage.googleapis.com/v1beta/openai';
+// ── CHAT API: NVIDIA ──────────────────────────────────────────────────
+const NVIDIA_API_KEY      = process.env.NVIDIA_API_KEY || process.env.GEMINI_API_KEY;
+const NVIDIA_BASE_URL     = 'https://integrate.api.nvidia.com/v1';
+const NVIDIA_THINKING     = process.env.NVIDIA_THINKING === 'true';
 
-const GEMINI_MODEL        = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-const GEMINI_MODEL_FAST   = process.env.GEMINI_MODEL_FAST || 'gemini-2.5-flash-lite';
-const GEMINI_VISION_MODEL = process.env.GEMINI_VISION_MODEL || GEMINI_MODEL;
-const GEMINI_EMBEDDING_MODEL = process.env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-001';
-const GEMINI_CHAT_FALLBACK_MODELS = (process.env.GEMINI_CHAT_FALLBACK_MODELS || `${GEMINI_MODEL_FAST},gemini-2.0-flash`)
-  .split(',')
-  .map(model => model.trim())
-  .filter(Boolean);
-const GEMINI_EMBEDDING_FALLBACK_MODELS = (process.env.GEMINI_EMBEDDING_FALLBACK_MODELS || 'gemini-embedding-2-preview')
-  .split(',')
-  .map(model => model.trim())
-  .filter(Boolean);
+const GEMINI_MODEL        = process.env.NVIDIA_MODEL        || 'moonshotai/kimi-k2.6';
+const GEMINI_MODEL_FAST   = process.env.NVIDIA_MODEL_FAST   || 'moonshotai/kimi-k2.6';
+const GEMINI_VISION_MODEL = process.env.NVIDIA_VISION_MODEL || 'moonshotai/kimi-k2.6';
+
+const GEMINI_CHAT_FALLBACK_MODELS = (
+  process.env.NVIDIA_CHAT_FALLBACK_MODELS || 'moonshotai/kimi-k2.6'
+).split(',').map(model => model.trim()).filter(Boolean);
+
+// ── EMBEDDING API: GOOGLE GEMINI (mantido) ────────────────────────────
+const GEMINI_API_KEY             = process.env.GEMINI_API_KEY;
+const GEMINI_BASE_URL            = 'https://generativelanguage.googleapis.com/v1beta/openai';
+const GEMINI_EMBEDDING_MODEL     = process.env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-001';
+const GEMINI_EMBEDDING_FALLBACK_MODELS = (
+  process.env.GEMINI_EMBEDDING_FALLBACK_MODELS || 'gemini-embedding-2-preview'
+).split(',').map(model => model.trim()).filter(Boolean);
 
 const IMAGE_BUCKET      = process.env.IMAGE_BUCKET || 'chat-images';
 const DEEPGRAM_KEY_RAW = process.env.DEEPGRAM_KEY || '';
@@ -667,6 +671,15 @@ function isRetryableGeminiError(err) {
   return [429, 500, 502, 503, 504].includes(status) || err?.code === 'ECONNABORTED';
 }
 
+// Headers para NVIDIA (chat)
+function nvidiaHeaders() {
+  return {
+    Authorization: `Bearer ${NVIDIA_API_KEY}`,
+    'Content-Type': 'application/json'
+  };
+}
+
+// Headers para Gemini (embedding apenas)
 function geminiHeaders() {
   return {
     Authorization: `Bearer ${GEMINI_API_KEY}`,
@@ -674,7 +687,7 @@ function geminiHeaders() {
   };
 }
 
-async function postGeminiChatCompletion(payload, { timeout = 15000, fallbackModels = GEMINI_CHAT_FALLBACK_MODELS } = {}) {
+async function postGeminiChatCompletion(payload, { timeout = 20000, fallbackModels = GEMINI_CHAT_FALLBACK_MODELS } = {}) {
   const models = uniqueModels([payload?.model || GEMINI_MODEL, ...fallbackModels]);
   let lastError = null;
 
@@ -682,10 +695,16 @@ async function postGeminiChatCompletion(payload, { timeout = 15000, fallbackMode
     const attempts = 2;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
+        const nvidiaPayload = {
+          ...payload,
+          model,
+          ...(NVIDIA_THINKING ? { chat_template_kwargs: { thinking: true } } : {})
+        };
+
         return await axios.post(
-          `${GEMINI_BASE_URL}/chat/completions`,
-          { ...payload, model },
-          { headers: geminiHeaders(), timeout }
+          `${NVIDIA_BASE_URL}/chat/completions`,
+          nvidiaPayload,
+          { headers: nvidiaHeaders(), timeout }
         );
       } catch (err) {
         lastError = err;
@@ -693,7 +712,7 @@ async function postGeminiChatCompletion(payload, { timeout = 15000, fallbackMode
         const canRetry = isRetryableGeminiError(err);
 
         if (!canRetry || attempt === attempts) {
-          if (status === 404) console.warn(`⚠️ Modelo Gemini indisponível ou inválido: ${model}`);
+          if (status === 404) console.warn(`⚠️ Modelo NVIDIA indisponível: ${model}`);
           break;
         }
 
@@ -702,7 +721,7 @@ async function postGeminiChatCompletion(payload, { timeout = 15000, fallbackMode
     }
   }
 
-  throw lastError || new Error('Gemini chat completion failed');
+  throw lastError || new Error('NVIDIA chat completion failed');
 }
 
 function calcularTypingDelay(texto) {
@@ -2782,7 +2801,7 @@ function limparRespostaPedidoRestaurante(texto = '') {
 async function respostaPedidoComGemini({ config, ctxPedido = {}, respostaBase, mensagemUsuario = '' }) {
   const base = String(respostaBase || '').trim();
   if (!base) return base;
-  if (!GEMINI_API_KEY) return limparRespostaPedidoRestaurante(base);
+  if (!NVIDIA_API_KEY) return limparRespostaPedidoRestaurante(base);
   if (isRestaurantBusiness(config) && ctxPedido?.itens?.length) {
     return limparRespostaPedidoRestaurante(base);
   }
@@ -3570,8 +3589,8 @@ async function buildContextForGemini({
 
 async function chamarGemini(config, knowledge, produtos, historico, mensagemUsuario, clienteId, telefoneLimpo, nomeContato) {
   try {
-    if (!GEMINI_API_KEY) {
-      console.error(`❌ [${clienteId}] GEMINI_API_KEY não configurada`);
+    if (!NVIDIA_API_KEY) {
+      console.error(`❌ [${clienteId}] NVIDIA_API_KEY não configurada`);
       return null;
     }
 
@@ -7229,8 +7248,8 @@ async function iniciarBot(clienteId, instance = clienteId, opcoes = {}) {
 app.get('/api/testar-gemini', async (req, res) => {
   applyCorsHeader(req, res);
 
-  if (!GEMINI_API_KEY) {
-    return res.json({ ok: false, erro: 'GEMINI_API_KEY não configurada' });
+  if (!NVIDIA_API_KEY) {
+    return res.json({ ok: false, erro: 'NVIDIA_API_KEY não configurada' });
   }
 
   try {

@@ -2163,6 +2163,7 @@ function extrairItemCardapioComObs(texto = '', cardapio = []) {
 }
 
 function extrairItemCardapioSimples(texto = '', cardapio = []) {
+  // Nunca extrai item se o cliente está pedindo o cardápio
   if (clientePediuCardapio(texto)) return null;
 
   const itemReal = encontrarItemCardapioPorIntencao(texto, cardapio);
@@ -5032,6 +5033,209 @@ async function enviarCardapioRestaurante({
 }
 
 // ==========================================
+// FLUXO AUTÔNOMO DE PEDIDO — IA controla tudo
+// Bloqueios: item fora do cardápio, preço inválido
+// ==========================================
+async function processarPedidoAutonomo({
+  config, sock, remetente, sessionId, clienteId,
+  telefoneValido, nomeContato, textoCompleto,
+  ctxPedido, stateScope, cardapio
+}) {
+  const itemComObs = extrairItemCardapioComObs(textoCompleto, cardapio);
+  const itemBatata = extrairItemBatataComTamanho(
+    textoCompleto, cardapio,
+    [textoCompleto, ctxPedido?.aguardando_item, ctxPedido?.ultimo_item_pendente].filter(Boolean).join('\n')
+  );
+  const itensMulti = extrairItensCardapioMultiplos(textoCompleto, cardapio);
+  const itemSimples = extrairItemCardapioSimples(textoCompleto, cardapio);
+
+  const itemNovo = itemBatata || itemComObs || (itensMulti.length === 1 ? itensMulti[0] : null) || itemSimples;
+
+  if (!itemBatata && textoMencionaBatataSemTamanho(textoCompleto)) {
+    const tamanhos = tamanhosBatataDisponiveis(cardapio);
+    const resp = `Qual tamanho da batata: ${tamanhos.join(', ') || 'P, M ou G'}?`;
+    await salvarContextoPedido(sessionId, { aguardando_item: 'batata', ultimo_item_pendente: 'batata frita' }, stateScope);
+    await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+    await enviarBaloes(sock, remetente, resp);
+    return true;
+  }
+
+  if (itensMulti.length > 1 && !clienteConfirmouPedido(textoCompleto)) {
+    const itens = mesclarItensPedido(ctxPedido?.itens || [], itensMulti);
+    if (itensSemPrecoValido(itens).length > 0) {
+      const resp = 'Não consegui confirmar o valor de um desses itens pelo cardápio.\n\nQual item você quer pedir?';
+      await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+      await enviarBaloes(sock, remetente, resp);
+      return true;
+    }
+    const ctx = { ...(ctxPedido || {}), itens, confirmou_itens: false };
+    await salvarContextoPedido(sessionId, { itens, confirmou_itens: false }, stateScope);
+    const resp = respostaProximaEtapaPedido(ctx, config);
+    await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+    await enviarBaloes(sock, remetente, resp);
+    return true;
+  }
+
+  if (itemNovo && !clienteConfirmouPedido(textoCompleto)) {
+    if (!itemNovo.preco || parseValorMonetario(itemNovo.preco) <= 0) {
+      const resp = `Não encontrei o preço de "${itemNovo.nome}" no cardápio cadastrado.\n\nQual item você quer pedir?`;
+      await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+      await enviarBaloes(sock, remetente, resp);
+      return true;
+    }
+    const itemReal = encontrarItemCardapioPorNome(itemNovo.nome, cardapio)
+      || encontrarItemCardapioPorTexto(itemNovo.nome, cardapio);
+    if (!itemReal) {
+      const resp = `Não encontrei "${itemNovo.nome}" no cardápio.\n\nQual item você quer pedir?`;
+      await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+      await enviarBaloes(sock, remetente, resp);
+      return true;
+    }
+
+    const itens = mesclarItensPedido(ctxPedido?.itens || [], [itemNovo]);
+    const ctx = { ...(ctxPedido || {}), itens, confirmou_itens: false };
+    await salvarContextoPedido(sessionId, { itens, confirmou_itens: false, aguardando_item: null, ultimo_item_pendente: null }, stateScope);
+    const resp = respostaProximaEtapaPedido(ctx, config);
+    await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+    await enviarBaloes(sock, remetente, resp);
+    return true;
+  }
+
+  if (clienteNaoQuerMaisItens(textoCompleto) && ctxPedido?.itens?.length) {
+    const ctx = { ...ctxPedido, confirmou_itens: true };
+    await salvarContextoPedido(sessionId, { confirmou_itens: true }, stateScope);
+    const resp = respostaProximaEtapaPedido(ctx, config);
+    await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+    await enviarBaloes(sock, remetente, resp);
+    return true;
+  }
+
+  if (ctxPedido?.itens?.length && !ctxPedido.nome_cliente) {
+    const nomeDetectado = extrairNomeClientePedido(textoCompleto);
+    if (nomeDetectado) {
+      const ctx = { ...ctxPedido, nome_cliente: nomeDetectado };
+      await salvarContextoPedido(sessionId, { nome_cliente: nomeDetectado }, stateScope);
+      const resp = respostaProximaEtapaPedido(ctx, config);
+      await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+      await enviarBaloes(sock, remetente, resp);
+      return true;
+    }
+  }
+
+  if (ctxPedido?.itens?.length && !ctxPedido.tipo_entrega) {
+    const t = normalizarTextoBusca(textoCompleto);
+    let tipoDetectado = null;
+    if (/\b(delivery|entrega|entregar)\b/.test(t)) tipoDetectado = 'delivery';
+    else if (/\b(retirada|retirar|buscar)\b/.test(t)) tipoDetectado = 'retirada';
+    else if (/\b(local|consumo|comer aqui)\b/.test(t)) tipoDetectado = 'local';
+
+    if (tipoDetectado && tipoEntregaPermitido(tipoDetectado, config)) {
+      const ctx = { ...ctxPedido, tipo_entrega: tipoDetectado };
+      await salvarContextoPedido(sessionId, { tipo_entrega: tipoDetectado }, stateScope);
+      const resp = respostaProximaEtapaPedido(ctx, config);
+      await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+      await enviarBaloes(sock, remetente, resp);
+      return true;
+    }
+  }
+
+  if (ctxPedido?.tipo_entrega === 'delivery' && !ctxPedido.endereco && !pedidoUsaLocalizacaoWhatsApp(ctxPedido || {})) {
+    const enderecoDireto = extrairEnderecoEntregaDireto(textoCompleto);
+    if (enderecoDireto) {
+      const ctx = { ...ctxPedido, endereco: enderecoDireto.endereco, ...(enderecoDireto.bairro ? { bairro: enderecoDireto.bairro } : {}) };
+      await salvarContextoPedido(sessionId, { tipo_entrega: 'delivery', endereco: enderecoDireto.endereco, ...(enderecoDireto.bairro ? { bairro: enderecoDireto.bairro } : {}) }, stateScope);
+      const resp = respostaProximaEtapaPedido(ctx, config);
+      await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+      await enviarBaloes(sock, remetente, resp);
+      return true;
+    }
+  }
+
+  if (ctxPedido?.itens?.length && !ctxPedido.pagamento) {
+    const t = normalizarTextoBusca(textoCompleto);
+    let pagDetectado = null;
+    if (/\bpix\b/.test(t)) pagDetectado = 'PIX';
+    else if (/\b(cr[eé]dito|credito)\b/.test(t)) pagDetectado = 'Cartão de crédito';
+    else if (/\b(d[eé]bito|debito)\b/.test(t)) pagDetectado = 'Cartão de débito';
+    else if (/\bcart[aã]o\b/.test(t)) pagDetectado = 'Cartão';
+    else if (/\bdinheiro\b/.test(t)) pagDetectado = 'Dinheiro';
+
+    if (pagDetectado && formaPagamentoPermitida(pagDetectado, config)) {
+      const ctx = { ...ctxPedido, pagamento: pagDetectado };
+      await salvarContextoPedido(sessionId, { pagamento: pagDetectado }, stateScope);
+      const resp = respostaProximaEtapaPedido(ctx, config);
+      await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+      await enviarBaloes(sock, remetente, resp);
+      return true;
+    }
+  }
+
+  if (clienteConfirmouPedido(textoCompleto)) {
+    const ctxAtual = await carregarContextoPedido(sessionId, stateScope);
+
+    if (pedidoRestauranteCompleto(ctxAtual)) {
+      const semPreco = itensSemPrecoValido(ctxAtual.itens || []);
+      if (semPreco.length > 0) {
+        const resp = `Não consegui confirmar o preço de ${semPreco.map(i => i.nome).join(', ')}.\n\nPreciso verificar antes de confirmar. Pode repetir o item pelo nome do cardápio?`;
+        await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+        await enviarBaloes(sock, remetente, resp);
+        return true;
+      }
+      const foraCardapio = (ctxAtual.itens || []).filter(item =>
+        !encontrarItemCardapioPorNome(item.nome, cardapio) &&
+        !encontrarItemCardapioPorTexto(item.nome, cardapio)
+      );
+      if (foraCardapio.length > 0) {
+        const resp = `${foraCardapio.map(i => i.nome).join(', ')} não está no cardápio cadastrado.\n\nQual item você quer pedir?`;
+        await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+        await enviarBaloes(sock, remetente, resp);
+        return true;
+      }
+
+      const respostaConfirmacao = await registrarPedidoRestaurante({
+        config,
+        clienteId,
+        telefoneLimpo: telefoneValido,
+        nomeContato,
+        ctxPedido: ctxAtual
+      });
+
+      await salvarMemoria(sessionId, 'assistant', respostaConfirmacao, config.workspace_id);
+      await enviarBaloes(sock, remetente, respostaConfirmacao);
+
+      if (respostaConfirmacao.includes('Em breve começa o preparo')) {
+        limparContextoPedido(sessionId, stateScope);
+      }
+      return true;
+    }
+
+    if (ctxAtual?.itens?.length) {
+      const resp = respostaProximaEtapaPedido(ctxAtual, config);
+      await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+      await enviarBaloes(sock, remetente, resp);
+      return true;
+    }
+  }
+
+  if (ctxPedido?.itens?.length && pareceComplementoDePedido(textoCompleto)) {
+    const resp = `Não encontrei esse item no cardápio.\n\nQual item você quer pedir?`;
+    await salvarMemoria(sessionId, 'assistant', resp, config.workspace_id);
+    await enviarBaloes(sock, remetente, resp);
+    return true;
+  }
+
+  return false;
+}
+
+async function enviarBaloes(sock, jid, texto) {
+  const partes = String(texto || '').split(/\n\n+/).map(p => p.trim()).filter(Boolean);
+  for (let i = 0; i < partes.length; i++) {
+    await sendHumanMessage(sock, jid, partes[i]);
+    if (i < partes.length - 1) await delay(400 + Math.random() * 400);
+  }
+}
+
+// ==========================================
 // PROCESSAR MENSAGEM ACUMULADA (após debounce)
 // CORREÇÃO 1: salvarMemoria do usuário só acontece AQUI
 // ==========================================
@@ -5596,384 +5800,33 @@ async function processarMensagemAcumulada(clienteId, instance, sock, remetente, 
         }
       }
 
-      if (clienteNaoQuerMaisItens(textoCompleto) && contextoPedidoAtual?.itens?.length) {
-        const ctxAtualizado = {
-          ...contextoPedidoAtual,
-          confirmou_itens: true
-        };
-        await salvarContextoPedido(sessionId, { confirmou_itens: true }, stateScope);
-
-        const respostaDiretaPedido = await respostaPedidoComGemini({
-          config,
-          ctxPedido: ctxAtualizado,
-          respostaBase: respostaProximaEtapaPedido(ctxAtualizado, config),
-          mensagemUsuario: textoCompleto
-        });
-        await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-
-        const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
-        for (const parte of partes) {
-          perfEtapa = Date.now();
-          await sendHumanMessage(sock, remetente, parte.trim());
-          perfWhatsApp += Date.now() - perfEtapa;
-          if (partes.length > 1) await delay(500);
-        }
-
-        console.log(`🧾 [${clienteId}] Cliente não quer mais itens — avançando fluxo`);
-        return;
-      }
-
-      const alteracaoPedido = extrairAlteracaoPedido(textoCompleto, contextoPedidoAtual, config.cardapio);
-      if (alteracaoPedido) {
-        const ctxAtualizado = aplicarAlteracaoPedido(contextoPedidoAtual, alteracaoPedido);
-        await salvarContextoPedido(sessionId, {
-          itens: ctxAtualizado.itens || [],
-          confirmou_itens: false,
-          aguardando_item: null,
-          ultimo_item_pendente: null
-        }, stateScope);
-
-        const respostaDiretaPedido = ctxAtualizado.itens?.length
-          ? respostaProximaEtapaPedido(ctxAtualizado, config)
-          : 'Pronto, retirei esse item do pedido.\n\nO que você vai querer pedir?';
-        await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-
-        const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
-        for (const parte of partes) {
-          perfEtapa = Date.now();
-          await sendHumanMessage(sock, remetente, parte.trim());
-          perfWhatsApp += Date.now() - perfEtapa;
-          if (partes.length > 1) await delay(500);
-        }
-
-        console.log(`🧾 [${clienteId}] Pedido alterado via conversation_session_state: ${alteracaoPedido.tipo}`);
-        return;
-      }
-
-      const itemComObservacao = extrairItemCardapioComObs(textoCompleto, config.cardapio);
-
-      if (itemComObservacao) {
-        const itens = mesclarItensPedido(contextoPedidoAtual?.itens || [], [itemComObservacao]);
-        const ctxAtualizado = {
-          ...(contextoPedidoAtual || {}),
-          itens,
-          confirmou_itens: false
-        };
-
-        await salvarContextoPedido(sessionId, {
-          itens,
-          confirmou_itens: false,
-          aguardando_item: null,
-          ultimo_item_pendente: null
-        }, stateScope);
-
-        const respostaDiretaPedido = await respostaPedidoComGemini({
-          config,
-          ctxPedido: ctxAtualizado,
-          respostaBase: respostaProximaEtapaPedido(ctxAtualizado, config),
-          mensagemUsuario: textoCompleto
-        });
-        await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-
-        const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
-        for (const parte of partes) {
-          perfEtapa = Date.now();
-          await sendHumanMessage(sock, remetente, parte.trim());
-          perfWhatsApp += Date.now() - perfEtapa;
-          if (partes.length > 1) await delay(500);
-        }
-
-        console.log(`📝 [${clienteId}] Item com observação resolvido localmente: ${itemComObservacao.nome}`);
-        return;
-      }
-
-      const contextoBatata = [
+      // -- FLUXO AUTONOMO ----------------------------------------------
+      const tratadoAutonomo = await processarPedidoAutonomo({
+        config,
+        sock,
+        remetente,
+        sessionId,
+        clienteId,
+        telefoneValido,
+        nomeContato,
         textoCompleto,
-        contextoPedidoAtual?.aguardando_item,
-        contextoPedidoAtual?.ultimo_item_pendente
-      ].filter(Boolean).join('\n');
-      const itemBatataComTamanho = extrairItemBatataComTamanho(
-        textoCompleto,
-        config.cardapio,
-        contextoBatata
-      );
+        ctxPedido: contextoPedidoAtual,
+        stateScope,
+        cardapio: config.cardapio || []
+      });
 
-      if (itemBatataComTamanho) {
-        const substituirBatataAnterior = !/\b(mais|tamb[eé]m|outra|outro|adiciona|coloca)\b/i.test(textoCompleto);
-        const itens = substituirBatataAnterior
-          ? mesclarItensPedidoSubstituindoBatata(contextoPedidoAtual?.itens || [], itemBatataComTamanho)
-          : mesclarItensPedido(contextoPedidoAtual?.itens || [], [itemBatataComTamanho]);
-        await salvarContextoPedido(sessionId, {
-          itens,
-          confirmou_itens: false,
-          aguardando_item: null,
-          ultimo_item_pendente: null
-        }, stateScope);
-
-        const ctxAtualizado = {
-          ...(contextoPedidoAtual || {}),
-          itens,
-          confirmou_itens: false
-        };
-        const respostaDiretaPedido = await respostaPedidoComGemini({
-          config,
-          ctxPedido: ctxAtualizado,
-          respostaBase: respostaProximaEtapaPedido(ctxAtualizado, config),
-          mensagemUsuario: textoCompleto
-        });
-
-        await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-
-        const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
-        for (const parte of partes) {
-          perfEtapa = Date.now();
-          await sendHumanMessage(sock, remetente, parte.trim());
-          perfWhatsApp += Date.now() - perfEtapa;
-          if (partes.length > 1) await delay(500);
-        }
-
-        console.log(`🍟 [${clienteId}] Batata com tamanho resolvida localmente: ${itemBatataComTamanho.nome}`);
-        return;
-      }
-
-      const itensMultiplos = extrairItensCardapioMultiplos(textoCompleto, config.cardapio);
-      if (itensMultiplos.length > 0 && textoMencionaBatataSemTamanho(textoCompleto) && !clienteConfirmouPedido(textoCompleto)) {
-        const itens = mesclarItensPedido(contextoPedidoAtual?.itens || [], itensMultiplos);
-        await salvarContextoPedido(sessionId, {
-          itens,
-          confirmou_itens: false,
-          aguardando_item: 'batata',
-          ultimo_item_pendente: 'batata frita'
-        }, stateScope);
-
-        const ctxAtualizado = {
-          ...(contextoPedidoAtual || {}),
-          itens,
-          confirmou_itens: false,
-          aguardando_item: 'batata',
-          ultimo_item_pendente: 'batata frita'
-        };
-        const tamanhos = tamanhosBatataDisponiveis(config.cardapio);
-        const respostaDiretaPedido = `${respostaProximaEtapaPedido(ctxAtualizado, config).split('\n\n')[0]}\n\nQual tamanho da batata: ${tamanhos.join(', ') || 'P, M ou G'}?`;
-
-        await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-
-        const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
-        for (const parte of partes) {
-          perfEtapa = Date.now();
-          await sendHumanMessage(sock, remetente, parte.trim());
-          perfWhatsApp += Date.now() - perfEtapa;
-          if (partes.length > 1) await delay(500);
-        }
-
-        console.log(`🍟 [${clienteId}] Item resolvido e tamanho da batata solicitado`);
-        return;
-      }
-
-      if (itensMultiplos.length === 0 && textoMencionaBatataSemTamanho(textoCompleto) && !clienteConfirmouPedido(textoCompleto)) {
-        await salvarContextoPedido(sessionId, {
-          aguardando_item: 'batata',
-          ultimo_item_pendente: 'batata frita'
-        }, stateScope);
-        const tamanhos = tamanhosBatataDisponiveis(config.cardapio);
-        const respostaDiretaPedido = `Qual tamanho da batata: ${tamanhos.join(', ') || 'P, M ou G'}?`;
-
-        await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-
-        await sendHumanMessage(sock, remetente, respostaDiretaPedido);
-        console.log(`🍟 [${clienteId}] Tamanho da batata solicitado antes de salvar item`);
-        return;
-      }
-
-      if (itensMultiplos.length > 1 && !clienteConfirmouPedido(textoCompleto)) {
-        const itens = mesclarItensPedido(contextoPedidoAtual?.itens || [], itensMultiplos);
-        await salvarContextoPedido(sessionId, {
-          itens,
-          confirmou_itens: false,
-          aguardando_item: null,
-          ultimo_item_pendente: null
-        }, stateScope);
-
-        const ctxAtualizado = {
-          ...(contextoPedidoAtual || {}),
-          itens,
-          confirmou_itens: false
-        };
-        const respostaDiretaPedido = await respostaPedidoComGemini({
-          config,
-          ctxPedido: ctxAtualizado,
-          respostaBase: respostaProximaEtapaPedido(ctxAtualizado, config),
-          mensagemUsuario: textoCompleto
-        });
-
-        await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-
-        const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
-        for (const parte of partes) {
-          perfEtapa = Date.now();
-          await sendHumanMessage(sock, remetente, parte.trim());
-          perfWhatsApp += Date.now() - perfEtapa;
-          if (partes.length > 1) await delay(500);
-        }
-
-        console.log(`🍽️ [${clienteId}] Itens múltiplos resolvidos localmente: ${itensMultiplos.map(i => i.nome).join(', ')}`);
-        return;
-      }
-
-      const itemSimples = extrairItemCardapioSimples(textoCompleto, config.cardapio);
-      if (itemSimples && !clienteConfirmouPedido(textoCompleto)) {
-        const itens = mesclarItensPedido(contextoPedidoAtual?.itens || [], [itemSimples]);
-        await salvarContextoPedido(sessionId, {
-          itens,
-          confirmou_itens: false,
-          aguardando_item: null,
-          ultimo_item_pendente: null
-        }, stateScope);
-
-        const ctxAtualizado = {
-          ...(contextoPedidoAtual || {}),
-          itens,
-          confirmou_itens: false
-        };
-        const respostaDiretaPedido = await respostaPedidoComGemini({
-          config,
-          ctxPedido: ctxAtualizado,
-          respostaBase: respostaProximaEtapaPedido(ctxAtualizado, config),
-          mensagemUsuario: textoCompleto
-        });
-
-        await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-
-        const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
-        for (const parte of partes) {
-          perfEtapa = Date.now();
-          await sendHumanMessage(sock, remetente, parte.trim());
-          perfWhatsApp += Date.now() - perfEtapa;
-          if (partes.length > 1) await delay(500);
-        }
-
-        console.log(`🍽️ [${clienteId}] Item resolvido localmente: ${itemSimples.nome}`);
-        return;
-      }
-
-      const opcoesParciais = opcoesCardapioPorTextoParcial(textoCompleto, config.cardapio);
-      if (!clienteConfirmouPedido(textoCompleto) && opcoesParciais.length === 1) {
-        const itemReal = opcoesParciais[0];
-        const preco = parseValorMonetario(itemReal.preco ?? itemReal.price);
-        if (preco > 0) {
-          const itemParcial = {
-            nome: itemReal.nome || itemReal.name,
-            qtd: extrairQuantidadePedido(textoCompleto),
-            preco
-          };
-          const itens = mesclarItensPedido(contextoPedidoAtual?.itens || [], [itemParcial]);
-          await salvarContextoPedido(sessionId, {
-            itens,
-            confirmou_itens: false,
-            aguardando_item: null,
-            ultimo_item_pendente: null
-          }, stateScope);
-
-          const ctxAtualizado = {
-            ...(contextoPedidoAtual || {}),
-            itens,
-            confirmou_itens: false
-          };
-          const respostaDiretaPedido = await respostaPedidoComGemini({
-            config,
-            ctxPedido: ctxAtualizado,
-            respostaBase: respostaProximaEtapaPedido(ctxAtualizado, config),
-            mensagemUsuario: textoCompleto
-          });
-
-          await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-
-          const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
-          for (const parte of partes) {
-            perfEtapa = Date.now();
-            await sendHumanMessage(sock, remetente, parte.trim());
-            perfWhatsApp += Date.now() - perfEtapa;
-            if (partes.length > 1) await delay(500);
-          }
-
-          console.log(`🍽️ [${clienteId}] Item parcial único resolvido localmente: ${itemParcial.nome}`);
-          return;
-        }
-      }
-
-      if (!clienteConfirmouPedido(textoCompleto) && opcoesParciais.length > 1 && opcoesParciais.length <= 5) {
-        const listaOpcoes = opcoesParciais
-          .map(item => {
-            const preco = parseValorMonetario(item.preco ?? item.price);
-            return `${item.nome || item.name}${preco > 0 ? ` R$ ${preco.toFixed(2)}` : ''}`;
-          })
-          .join(' ou ');
-        const respostaDiretaPedido = `Tem ${listaOpcoes}.\n\nQual desses você quer?`;
-
-        await salvarContextoPedido(sessionId, {
-          aguardando_item: textoCompleto,
-          ultimo_item_pendente: textoCompleto
-        }, stateScope);
-        await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-
-        const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
-        for (const parte of partes) {
-          perfEtapa = Date.now();
-          await sendHumanMessage(sock, remetente, parte.trim());
-          perfWhatsApp += Date.now() - perfEtapa;
-          if (partes.length > 1) await delay(500);
-        }
-
-        console.log(`🍽️ [${clienteId}] Item parcial ambíguo — opções enviadas`);
-        return;
-      }
-
-      if (contextoPedidoAtual?.itens?.length && pareceComplementoDePedido(textoCompleto)) {
-        const respostaDiretaPedido = respostaItemNaoLocalizadoComCardapio(textoCompleto);
-        await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-
-        const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
-        for (const parte of partes) {
-          perfEtapa = Date.now();
-          await sendHumanMessage(sock, remetente, parte.trim());
-          perfWhatsApp += Date.now() - perfEtapa;
-          if (partes.length > 1) await delay(500);
-        }
-
-        await enviarCardapioRestaurante({
-          config,
-          sock,
-          remetente,
-          sessionId,
+      if (tratadoAutonomo) {
+        // Salva no inbox e encerra - nao chama Gemini
+        await salvarMensagem({
           clienteId,
-          telefoneValido,
+          telefone: telefoneValido,
+          role: 'assistant',
+          content: bufferMensagens[sessionId]?.join('\n') || textoCompleto,
           nomeContato
         });
-
-        console.log(`📋 [${clienteId}] Item não localizado; cardápio enviado para resolver escolha`);
         return;
       }
-
-      if (clienteConfirmouPedido(textoCompleto) && ctxPedidoAtual?.itens?.length) {
-        const respostaDiretaPedido = await respostaPedidoComGemini({
-          config,
-          ctxPedido: ctxPedidoAtual,
-          respostaBase: respostaProximaEtapaPedido(ctxPedidoAtual, config),
-          mensagemUsuario: textoCompleto
-        });
-        await salvarMemoria(sessionId, 'assistant', respostaDiretaPedido, config.workspace_id);
-
-        const partes = respostaDiretaPedido.split(/\n\n+/).filter(t => t.trim().length > 0);
-        for (const parte of partes) {
-          perfEtapa = Date.now();
-          await sendHumanMessage(sock, remetente, parte.trim());
-          perfWhatsApp += Date.now() - perfEtapa;
-          if (partes.length > 1) await delay(500);
-        }
-
-        console.log(`🧾 [${clienteId}] Confirmação recebida, mas ainda faltam dados do pedido`);
-        return;
-      }
+      // -- FIM FLUXO AUTONOMO - se chegou aqui, chama o Gemini --------
     }
 
     // ── CLÍNICA: extração direta da mensagem ──────────────────────────
